@@ -313,6 +313,7 @@ app.post("/api/profissionais", async (req, res) => {
       .insert([
         {
           nome: nome.trim(),
+          profissao: "Não informada",
           telefone,
           paisContacto: paisContactoFinal,
           email: emailFormatado,
