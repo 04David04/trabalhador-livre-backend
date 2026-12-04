@@ -279,15 +279,14 @@ app.get("/api/areas", async (req, res) => {
 });
 
 // 4. Cadastro de profissional
-app.post("/api/profissionais", upload.single("foto"), async (req, res) => {
+app.post("/api/profissionais", async (req, res) => {
   try {
-    const {
-      nome, profissao, status, telefone, whatsapp, paisContacto, paisWhat,
-      email, localizacao, trabalho, domicilio, senha,
-    } = req.body;
+    const { nome, telefone, paisContacto, email, senha } = req.body || {};
 
-    if (!email) {
-      return res.status(400).json({ error: "O e-mail é obrigatório." });
+    if (!nome || !telefone || !email || !senha) {
+      return res.status(400).json({
+        error: "Nome, telefone, e-mail e senha são obrigatórios.",
+      });
     }
 
     const emailFormatado = email.toLowerCase().trim();
@@ -306,41 +305,28 @@ app.post("/api/profissionais", upload.single("foto"), async (req, res) => {
       });
     }
 
-    let fotoUrl = null;
-    if (req.file) {
-      fotoUrl = await uploadParaStorage(req.file, "profissionais");
-    }
-
     const senhaHash = await bcrypt.hash(senha, 10);
-
     const paisContactoFinal = paisContacto && paisContacto !== "undefined" ? paisContacto : "+258";
-    const paisWhatFinal = paisWhat && paisWhat !== "undefined" ? paisWhat : "+258";
 
     const { data, error } = await supabase
       .from("profissionais")
       .insert([
         {
-          nome,
-          profissao,
-          status: status || "Disponível",
+          nome: nome.trim(),
           telefone,
-          whatsapp,
           paisContacto: paisContactoFinal,
-          paisWhat: paisWhatFinal,
           email: emailFormatado,
-          localizacao,
-          trabalho,
-          domicilio: domicilio || "Sim",
-          foto: fotoUrl,
+          senha: senhaHash,
+          status: "Disponível",
+          domicilio: "Sim",
           verificado: false,
           visualizacoes: 0,
           trabalhos_realizados: 0,
           avaliacao: 0.0,
           condicao: "Pendente",
-          senha: senhaHash,
         },
       ])
-      .select();
+      .select("id, nome, telefone, paisContacto, email");
 
     if (error) throw error;
 
