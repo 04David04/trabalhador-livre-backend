@@ -93,6 +93,54 @@ async function uploadParaStorage(file, bucket, pasta = "") {
   return publicUrlData.publicUrl;
 }
 
+function criarTokenSessao(profissionalId) {
+  const payload = Buffer.from(JSON.stringify({
+    sub: String(profissionalId),
+    exp: Math.floor(Date.now() / 1000) + 24 * 60 * 60,
+  })).toString("base64url");
+  const assinatura = crypto
+    .createHmac("sha256", process.env.SESSION_SECRET || supabaseServiceKey)
+    .update(payload)
+    .digest("base64url");
+
+  return `${payload}.${assinatura}`;
+}
+
+async function obterUsuarioAutenticado(req) {
+  const authorization = req.headers.authorization || "";
+  const correspondencia = authorization.match(/^Bearer\s+([^\s]+)$/i);
+  if (!correspondencia) return null;
+
+  try {
+    const [payload, assinatura] = correspondencia[1].split(".");
+    if (!payload || !assinatura) return null;
+
+    const assinaturaEsperada = crypto
+      .createHmac("sha256", process.env.SESSION_SECRET || supabaseServiceKey)
+      .update(payload)
+      .digest();
+    const assinaturaRecebida = Buffer.from(assinatura, "base64url");
+    if (
+      assinaturaRecebida.length !== assinaturaEsperada.length ||
+      !crypto.timingSafeEqual(assinaturaRecebida, assinaturaEsperada)
+    ) return null;
+
+    const dados = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!dados.sub || dados.exp <= Math.floor(Date.now() / 1000)) return null;
+
+    const { data: usuario, error } = await supabase
+      .from("profissionais")
+      .select("id, excluido, bloqueado")
+      .eq("id", dados.sub)
+      .maybeSingle();
+
+    if (error || !usuario || usuario.excluido || usuario.bloqueado) return null;
+    return usuario;
+  } catch (error) {
+    return null;
+  }
+}
+
 // ------------------------------------------------------------------
 // MIDDLEWARE DE AUTENTICAÇÃO DE ADMINISTRADOR
 // ------------------------------------------------------------------
@@ -127,6 +175,7 @@ const verificarAdmin = async (req, res, next) => {
 // 1. Listar profissionais PÚBLICOS
 app.get("/api/profissionais", async (req, res) => {
   try {
+    const usuarioAutenticado = await obterUsuarioAutenticado(req);
     const { data: profissionais, error: errProf } = await supabase
       .from("profissionais")
       .select("*")
@@ -159,12 +208,17 @@ app.get("/api/profissionais", async (req, res) => {
       const stats = statsPorProf[p.id] || { soma: 0, total: 0 };
       const media = stats.total > 0 ? stats.soma / stats.total : 0;
 
-      return {
+      const profissional = {
         ...p,
         avaliacao: Number(media.toFixed(2)),
         total_avaliacoes: stats.total,
         pontosTotais: stats.soma,
       };
+
+      if (usuarioAutenticado) return profissional;
+
+      const { telefone, whatsapp, ...dadosPublicos } = profissional;
+      return dadosPublicos;
     });
 
     res.json(resultado);
@@ -345,7 +399,8 @@ app.post("/api/login", async (req, res) => {
 
     delete profissional.senha;
 
-    res.status(200).json({ message: "Login efetuado com sucesso!", profissional });
+    const token = criarTokenSessao(profissional.id);
+    res.status(200).json({ message: "Login efetuado com sucesso!", profissional, token });
   } catch (error) {
     console.error("Erro no login:", error);
     res.status(500).json({ error: error.message || "Erro interno no servidor." });
