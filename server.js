@@ -432,26 +432,49 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     const { id } = req.params;
     const {
       nome, status, telefone, whatsapp, email, profissao,
-      localizacao, trabalho, domicilio, paisContacto, paisWhat, senha, role,
+      localizacao, trabalho, domicilio, paisContacto, paisWhat,
+      senha, senhaAtual, senhaNova, confirmarSenha, role,
     } = req.body;
 
     const usuarioAutenticado = await obterUsuarioAutenticado(req);
+
     if (!usuarioAutenticado) {
       return res.status(401).json({ error: "Sessão inválida ou expirada." });
     }
 
     const ehAdmin = usuarioAutenticado.role === "admin";
+
     if (!ehAdmin && String(usuarioAutenticado.id) !== String(id)) {
-      return res.status(403).json({ error: "Não tens permissão para alterar este perfil." });
+      return res.status(403).json({
+        error: "Não tens permissão para alterar este perfil.",
+      });
     }
 
-    if (senha !== undefined && (typeof senha !== "string" || !senha.trim())) {
-      return res.status(400).json({ error: "A senha enviada não é válida." });
+    const novaSenha = senhaNova || senha;
+    const alterandoSenha =
+      senhaAtual !== undefined ||
+      novaSenha !== undefined ||
+      confirmarSenha !== undefined;
+
+    if (alterandoSenha) {
+      if (!senhaAtual) {
+        return res.status(400).json({ error: "A senha antiga é obrigatória." });
+      }
+
+      if (!novaSenha) {
+        return res.status(400).json({ error: "A senha nova é obrigatória." });
+      }
+
+      if (novaSenha !== confirmarSenha) {
+        return res.status(400).json({
+          error: "A nova senha e a confirmação não coincidem.",
+        });
+      }
     }
 
     const { data: profissionalAtual, error: erroBusca } = await supabase
       .from("profissionais")
-      .select("foto, role")
+      .select("foto, role, senha")
       .eq("id", id)
       .single();
 
@@ -459,61 +482,108 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       return res.status(404).json({ error: "Profissional não encontrado." });
     }
 
+    if (alterandoSenha) {
+      const senhaCorreta = await bcrypt.compare(
+        senhaAtual,
+        profissionalAtual.senha
+      );
+
+      if (!senhaCorreta) {
+        return res.status(400).json({
+          error: "A senha antiga está incorreta.",
+        });
+      }
+    }
+
     let novaFotoUrl = profissionalAtual.foto;
 
     if (req.file) {
-      const caminhoAntigo = extrairCaminhoBucket(profissionalAtual.foto, "profissionais");
+      const caminhoAntigo = extrairCaminhoBucket(
+        profissionalAtual.foto,
+        "profissionais"
+      );
+
       if (caminhoAntigo) {
-        await supabase.storage.from("profissionais").remove([caminhoAntigo]);
+        await supabase.storage
+          .from("profissionais")
+          .remove([caminhoAntigo]);
       }
-      novaFotoUrl = await uploadParaStorage(req.file, "profissionais", "perfis");
+
+      novaFotoUrl = await uploadParaStorage(
+        req.file,
+        "profissionais",
+        "perfis"
+      );
     }
 
-    const paisContactoFinal = paisContacto && paisContacto !== "undefined" ? paisContacto : "+258";
-    const paisWhatFinal = paisWhat && paisWhat !== "undefined" ? paisWhat : "+258";
+    const paisContactoFinal =
+      paisContacto && paisContacto !== "undefined" ? paisContacto : "+258";
+
+    const paisWhatFinal =
+      paisWhat && paisWhat !== "undefined" ? paisWhat : "+258";
 
     const camposAtualizacao = {
-      nome, status, telefone, whatsapp,
+      nome,
+      status,
+      telefone,
+      whatsapp,
       email: email ? email.toLowerCase() : undefined,
       profissao,
-      localizacao, trabalho, domicilio,
+      localizacao,
+      trabalho,
+      domicilio,
       paisContacto: paisContactoFinal,
       paisWhat: paisWhatFinal,
       foto: novaFotoUrl,
     };
 
-    if (senha !== undefined) {
-      camposAtualizacao.senha = await bcrypt.hash(senha, 10);
+    if (alterandoSenha) {
+      camposAtualizacao.senha = await bcrypt.hash(novaSenha, 10);
     }
 
     if (role !== undefined) {
       const rolesPermitidos = ["cliente", "profissional", "admin"];
+
       if (!rolesPermitidos.includes(role)) {
         return res.status(400).json({ error: "Role inválido." });
       }
 
       if (ehAdmin) {
         camposAtualizacao.role = role;
-      } else if (profissionalAtual.role === "cliente" && role === "profissional") {
+      } else if (
+        profissionalAtual.role === "cliente" &&
+        role === "profissional"
+      ) {
         camposAtualizacao.role = role;
-      } else if (role !== profissionalAtual.role || role === "admin") {
-        return res.status(403).json({ error: "Não tens permissão para alterar este role." });
+      } else if (
+        role !== profissionalAtual.role ||
+        role === "admin"
+      ) {
+        return res.status(403).json({
+          error: "Não tens permissão para alterar este role.",
+        });
       }
     }
 
-    const { data: profissionalAtualizado, error: updateError } = await supabase
-      .from("profissionais")
-      .update(camposAtualizacao)
-      .eq("id", id)
-      .select();
+    const { data: profissionalAtualizado, error: updateError } =
+      await supabase
+        .from("profissionais")
+        .update(camposAtualizacao)
+        .eq("id", id)
+        .select();
 
     if (updateError) {
       console.error("Erro ao atualizar banco:", updateError);
-      return res.status(500).json({ error: "Erro ao guardar as alterações no perfil." });
+      return res.status(500).json({
+        error: "Erro ao guardar as alterações no perfil.",
+      });
     }
 
     const perfilAtualizado = profissionalAtualizado[0];
-    if (perfilAtualizado) delete perfilAtualizado.senha;
+
+    if (perfilAtualizado) {
+      delete perfilAtualizado.senha;
+    }
 
     return res.status(200).json({
       message: "Perfil atualizado com sucesso!",
@@ -521,7 +591,9 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     });
   } catch (error) {
     console.error("Erro na atualização do perfil:", error);
-    return res.status(500).json({ error: "Erro interno ao atualizar perfil." });
+    return res.status(500).json({
+      error: "Erro interno ao atualizar perfil.",
+    });
   }
 });
 
