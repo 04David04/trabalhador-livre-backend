@@ -130,7 +130,7 @@ async function obterUsuarioAutenticado(req) {
 
     const { data: usuario, error } = await supabase
       .from("profissionais")
-      .select("id, excluido, bloqueado")
+      .select("id, role, excluido, bloqueado")
       .eq("id", dados.sub)
       .maybeSingle();
 
@@ -313,11 +313,8 @@ app.post("/api/profissionais", async (req, res) => {
       .insert([
         {
           nome: nome.trim(),
-          profissao: "Não informada",
           telefone,
-          whatsapp: telefone,
           paisContacto: paisContactoFinal,
-          paisWhat: paisContactoFinal,
           email: emailFormatado,
           senha: senhaHash,
           status: "Disponível",
@@ -435,12 +432,26 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     const { id } = req.params;
     const {
       nome, status, telefone, whatsapp, email, profissao,
-      localizacao, trabalho, domicilio, paisContacto, paisWhat,
+      localizacao, trabalho, domicilio, paisContacto, paisWhat, senha, role,
     } = req.body;
+
+    const usuarioAutenticado = await obterUsuarioAutenticado(req);
+    if (!usuarioAutenticado) {
+      return res.status(401).json({ error: "Sessão inválida ou expirada." });
+    }
+
+    const ehAdmin = usuarioAutenticado.role === "admin";
+    if (!ehAdmin && String(usuarioAutenticado.id) !== String(id)) {
+      return res.status(403).json({ error: "Não tens permissão para alterar este perfil." });
+    }
+
+    if (senha !== undefined && (typeof senha !== "string" || !senha.trim())) {
+      return res.status(400).json({ error: "A senha enviada não é válida." });
+    }
 
     const { data: profissionalAtual, error: erroBusca } = await supabase
       .from("profissionais")
-      .select("foto")
+      .select("foto, role")
       .eq("id", id)
       .single();
 
@@ -461,17 +472,38 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     const paisContactoFinal = paisContacto && paisContacto !== "undefined" ? paisContacto : "+258";
     const paisWhatFinal = paisWhat && paisWhat !== "undefined" ? paisWhat : "+258";
 
+    const camposAtualizacao = {
+      nome, status, telefone, whatsapp,
+      email: email ? email.toLowerCase() : undefined,
+      profissao,
+      localizacao, trabalho, domicilio,
+      paisContacto: paisContactoFinal,
+      paisWhat: paisWhatFinal,
+      foto: novaFotoUrl,
+    };
+
+    if (senha !== undefined) {
+      camposAtualizacao.senha = await bcrypt.hash(senha, 10);
+    }
+
+    if (role !== undefined) {
+      const rolesPermitidos = ["cliente", "profissional", "admin"];
+      if (!rolesPermitidos.includes(role)) {
+        return res.status(400).json({ error: "Role inválido." });
+      }
+
+      if (ehAdmin) {
+        camposAtualizacao.role = role;
+      } else if (profissionalAtual.role === "cliente" && role === "profissional") {
+        camposAtualizacao.role = role;
+      } else if (role !== profissionalAtual.role || role === "admin") {
+        return res.status(403).json({ error: "Não tens permissão para alterar este role." });
+      }
+    }
+
     const { data: profissionalAtualizado, error: updateError } = await supabase
       .from("profissionais")
-      .update({
-        nome, status, telefone, whatsapp,
-        email: email ? email.toLowerCase() : undefined,
-        profissao,
-        localizacao, trabalho, domicilio,
-        paisContacto: paisContactoFinal,
-        paisWhat: paisWhatFinal,
-        foto: novaFotoUrl,
-      })
+      .update(camposAtualizacao)
       .eq("id", id)
       .select();
 
@@ -480,9 +512,12 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       return res.status(500).json({ error: "Erro ao guardar as alterações no perfil." });
     }
 
+    const perfilAtualizado = profissionalAtualizado[0];
+    if (perfilAtualizado) delete perfilAtualizado.senha;
+
     return res.status(200).json({
       message: "Perfil atualizado com sucesso!",
-      profissional: profissionalAtualizado[0],
+      profissional: perfilAtualizado,
     });
   } catch (error) {
     console.error("Erro na atualização do perfil:", error);
