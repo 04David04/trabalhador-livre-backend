@@ -488,6 +488,7 @@ app.post("/api/login/verificar", async (req, res) => {
 app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
   try {
     const { id } = req.params;
+    const body = req.body || {};
     const {
       nome,
       status,
@@ -505,7 +506,7 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       senhaNova,
       confirmarSenha,
       role,
-    } = req.body;
+    } = body;
 
     const usuarioAutenticado = await obterUsuarioAutenticado(req);
 
@@ -521,14 +522,17 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       });
     }
 
-    const novaSenha = senhaNova || senha;
-    const alterandoSenha =
-      senhaAtual !== undefined ||
-      novaSenha !== undefined ||
-      confirmarSenha !== undefined;
+    const senhaAtualLimpa = String(senhaAtual || "").trim();
+    const novaSenha = String(senhaNova || senha || "").trim();
+    const confirmarSenhaLimpa = String(confirmarSenha || "").trim();
+
+    // Só exige/valida senha se houver algum campo de senha preenchido
+    const alterandoSenha = Boolean(
+      senhaAtualLimpa || novaSenha || confirmarSenhaLimpa
+    );
 
     if (alterandoSenha) {
-      if (!senhaAtual) {
+      if (!senhaAtualLimpa) {
         return res.status(400).json({ error: "A senha antiga é obrigatória." });
       }
 
@@ -543,7 +547,7 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
         });
       }
 
-      if (novaSenha !== confirmarSenha) {
+      if (novaSenha !== confirmarSenhaLimpa) {
         return res.status(400).json({
           error: "A nova senha e a confirmação não coincidem.",
         });
@@ -562,7 +566,7 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
 
     if (alterandoSenha) {
       const senhaCorreta = await bcrypt.compare(
-        senhaAtual,
+        senhaAtualLimpa,
         profissionalAtual.senha
       );
 
@@ -588,26 +592,34 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       novaFotoUrl = await uploadParaStorage(req.file, "profissionais", "perfis");
     }
 
-    const paisContactoFinal =
-      paisContacto && paisContacto !== "undefined" ? paisContacto : "+258";
+    const camposAtualizacao = {};
 
-    const paisWhatFinal =
-      paisWhat && paisWhat !== "undefined" ? paisWhat : "+258";
-
-    const camposAtualizacao = {
-      nome,
-      status,
-      telefone,
-      whatsapp,
-      email: email ? email.toLowerCase() : undefined,
-      profissao,
-      localizacao,
-      trabalho,
-      domicilio,
-      paisContacto: paisContactoFinal,
-      paisWhat: paisWhatFinal,
-      foto: novaFotoUrl,
+    const definirSePresente = (chave, valor) => {
+      if (valor !== undefined && valor !== null && valor !== "undefined") {
+        camposAtualizacao[chave] = valor;
+      }
     };
+
+    definirSePresente("nome", nome);
+    definirSePresente("status", status);
+    definirSePresente("telefone", telefone);
+    definirSePresente("whatsapp", whatsapp);
+    if (email !== undefined && email !== null && email !== "undefined") {
+      const emailLimpo = String(email).trim().toLowerCase();
+      if (emailLimpo) {
+        camposAtualizacao.email = emailLimpo;
+      }
+    }
+    definirSePresente("profissao", profissao);
+    definirSePresente("localizacao", localizacao);
+    definirSePresente("trabalho", trabalho);
+    definirSePresente("domicilio", domicilio);
+    definirSePresente("paisContacto", paisContacto);
+    definirSePresente("paisWhat", paisWhat);
+
+    if (req.file) {
+      camposAtualizacao.foto = novaFotoUrl;
+    }
 
     if (alterandoSenha) {
       camposAtualizacao.senha = await bcrypt.hash(novaSenha, 10);
@@ -629,6 +641,12 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
           error: "Não tens permissão para alterar este role.",
         });
       }
+    }
+
+    if (Object.keys(camposAtualizacao).length === 0) {
+      return res.status(400).json({
+        error: "Nenhum campo válido enviado para atualização.",
+      });
     }
 
     const { data: profissionalAtualizado, error: updateError } = await supabase
@@ -661,7 +679,6 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     });
   }
 });
-
 // 8. Esqueci a senha (gera código de 6 dígitos + token web, ambos válidos por 30 min)
 app.post("/api/esquecisenha", async (req, res) => {
   try {
