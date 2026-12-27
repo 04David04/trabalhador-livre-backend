@@ -167,26 +167,38 @@ async function obterUsuarioAutenticado(req) {
 // ------------------------------------------------------------------
 const verificarAdmin = async (req, res, next) => {
   try {
-    const adminId = req.headers["x-admin-id"];
+    const usuarioToken = await obterUsuarioAutenticado(req);
+    if (usuarioToken && usuarioToken.role === "admin") {
+      req.adminUsuario = usuarioToken;
+      return next();
+    }
 
+    const adminId = req.headers["x-admin-id"];
     if (!adminId) {
       return res
         .status(401)
-        .json({ error: "Acesso não autorizado. ID do administrador ausente." });
+        .json({ error: "Acesso não autorizado. Credenciais de admin ausentes." });
     }
 
     const { data: admin, error } = await supabase
       .from("profissionais")
-      .select("role")
+      .select("id, role, excluido, bloqueado")
       .eq("id", adminId)
       .maybeSingle();
 
-    if (error || !admin || admin.role !== "admin") {
+    if (
+      error ||
+      !admin ||
+      admin.excluido ||
+      admin.bloqueado ||
+      admin.role !== "admin"
+    ) {
       return res
         .status(403)
         .json({ error: "Acesso negado. Apenas administradores têm permissão." });
     }
 
+    req.adminUsuario = admin;
     next();
   } catch (err) {
     res
@@ -206,7 +218,7 @@ app.get("/api/profissionais", async (req, res) => {
     const { data: profissionais, error: errProf } = await supabase
       .from("profissionais")
       .select("*")
-      .eq("condicao", "Aprovado")
+      .eq("role", "profissional")
       .eq("bloqueado", false)
       .or("excluido.is.null,excluido.eq.false")
       .order("destaque", { ascending: false })
@@ -231,7 +243,7 @@ app.get("/api/profissionais", async (req, res) => {
       statsPorProf[a.profissional].total += 1;
     });
 
-    const resultado = profissionais.map((p) => {
+    const resultado = (profissionais || []).map((p) => {
       const stats = statsPorProf[p.id] || { soma: 0, total: 0 };
       const media = stats.total > 0 ? stats.soma / stats.total : 0;
 
@@ -241,6 +253,7 @@ app.get("/api/profissionais", async (req, res) => {
         total_avaliacoes: stats.total,
         pontosTotais: stats.soma,
       };
+      delete profissional.senha;
 
       if (usuarioAutenticado) return profissional;
 
@@ -307,7 +320,7 @@ app.get("/api/areas", async (req, res) => {
   }
 });
 
-// 4. Cadastro de profissional / conta inicial
+// 4. Cadastro de conta inicial (sempre começa como cliente)
 app.post("/api/profissionais", async (req, res) => {
   try {
     const { nome, telefone, paisContacto, email, senha } = req.body || {};
@@ -354,24 +367,25 @@ app.post("/api/profissionais", async (req, res) => {
           paisContacto: paisContactoFinal,
           email: emailFormatado,
           senha: senhaHash,
+          role: "cliente",
+          pedido_promocao: "nenhum",
           status: "Disponível",
           domicilio: "Sim",
           verificado: false,
           visualizacoes: 0,
           trabalhos_realizados: 0,
           avaliacao: 0.0,
-          condicao: "Pendente",
         },
       ])
-      .select("id, nome, telefone, paisContacto, email");
+      .select("id, nome, telefone, paisContacto, email, role, pedido_promocao");
 
     if (error) throw error;
 
-    res.status(201).json({ message: "Profissional cadastrado com sucesso!", data });
+    res.status(201).json({ message: "Conta cadastrada com sucesso!", data });
   } catch (error) {
     console.error("Erro no cadastro:", error);
     res.status(500).json({
-      error: error.message || "Erro interno ao cadastrar profissional.",
+      error: error.message || "Erro interno ao cadastrar conta.",
     });
   }
 });
@@ -484,7 +498,7 @@ app.post("/api/login/verificar", async (req, res) => {
   }
 });
 
-// 7. Atualizar perfil
+// 7. Atualizar perfil (NUNCA permite auto-alteração de role ou pedido_promocao)
 app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
   try {
     const { id } = req.params;
@@ -506,6 +520,7 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       senhaNova,
       confirmarSenha,
       role,
+      pedido_promocao,
     } = body;
 
     const usuarioAutenticado = await obterUsuarioAutenticado(req);
@@ -526,7 +541,6 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     const novaSenha = String(senhaNova || senha || "").trim();
     const confirmarSenhaLimpa = String(confirmarSenha || "").trim();
 
-    // Só exige/valida senha se houver algum campo de senha preenchido
     const alterandoSenha = Boolean(
       senhaAtualLimpa || novaSenha || confirmarSenhaLimpa
     );
@@ -625,22 +639,21 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       camposAtualizacao.senha = await bcrypt.hash(novaSenha, 10);
     }
 
-    if (role !== undefined) {
+    // Apenas admin pode alterar role ou pedido_promocao diretamente via PUT
+    if (role !== undefined && ehAdmin) {
       const rolesPermitidos = ["cliente", "profissional", "admin"];
-
       if (!rolesPermitidos.includes(role)) {
         return res.status(400).json({ error: "Role inválido." });
       }
+      camposAtualizacao.role = role;
+    }
 
-      if (ehAdmin) {
-        camposAtualizacao.role = role;
-      } else if (profissionalAtual.role === "cliente" && role === "profissional") {
-        camposAtualizacao.role = role;
-      } else if (role !== profissionalAtual.role || role === "admin") {
-        return res.status(403).json({
-          error: "Não tens permissão para alterar este role.",
-        });
+    if (pedido_promocao !== undefined && ehAdmin) {
+      const estadosPermitidos = ["nenhum", "pendente", "aprovado", "rejeitado"];
+      if (!estadosPermitidos.includes(pedido_promocao)) {
+        return res.status(400).json({ error: "Estado de pedido inválido." });
       }
+      camposAtualizacao.pedido_promocao = pedido_promocao;
     }
 
     if (Object.keys(camposAtualizacao).length === 0) {
@@ -663,7 +676,6 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     }
 
     const perfilAtualizado = profissionalAtualizado[0];
-
     if (perfilAtualizado) {
       delete perfilAtualizado.senha;
     }
@@ -679,7 +691,80 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
     });
   }
 });
-// 8. Esqueci a senha (gera código de 6 dígitos + token web, ambos válidos por 30 min)
+
+// 7b. Solicitar promoção para trabalhador (aguarda aprovação do admin)
+app.post("/api/profissionais/:id/solicitar-promocao", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const usuarioAutenticado = await obterUsuarioAutenticado(req);
+
+    if (!usuarioAutenticado) {
+      return res.status(401).json({ error: "Sessão inválida ou expirada." });
+    }
+
+    const ehAdmin = usuarioAutenticado.role === "admin";
+    if (!ehAdmin && String(usuarioAutenticado.id) !== String(id)) {
+      return res.status(403).json({
+        error: "Não tens permissão para solicitar promoção desta conta.",
+      });
+    }
+
+    const { data: atual, error: erroBusca } = await supabase
+      .from("profissionais")
+      .select("id, role, pedido_promocao, excluido")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (erroBusca || !atual || atual.excluido) {
+      return res.status(404).json({ error: "Conta não encontrada." });
+    }
+
+    if (atual.role === "profissional") {
+      return res.status(400).json({ error: "A conta já é de trabalhador." });
+    }
+
+    const { profissao, area_id, trabalho, whatsapp, paisWhat, localizacao, domicilio } =
+      req.body || {};
+
+    const campos = {
+      pedido_promocao: "pendente",
+      pedido_promocao_em: new Date().toISOString(),
+      pedido_promocao_obs: null,
+    };
+
+    if (profissao) campos.profissao = String(profissao).trim();
+    if (area_id !== undefined && area_id !== null) campos.area_id = area_id;
+    if (trabalho !== undefined) campos.trabalho = trabalho;
+    if (whatsapp !== undefined) campos.whatsapp = whatsapp;
+    if (paisWhat !== undefined) campos.paisWhat = paisWhat;
+    if (localizacao !== undefined) campos.localizacao = localizacao;
+    if (domicilio !== undefined) campos.domicilio = domicilio;
+
+    const { data: atualizado, error: erroUpdate } = await supabase
+      .from("profissionais")
+      .update(campos)
+      .eq("id", id)
+      .select(
+        "id, nome, email, role, profissao, area_id, whatsapp, paisWhat, localizacao, trabalho, domicilio, pedido_promocao, pedido_promocao_em, pedido_promocao_obs"
+      )
+      .single();
+
+    if (erroUpdate) throw erroUpdate;
+
+    return res.status(200).json({
+      message:
+        "Pedido de promoção enviado! Aguarda aprovação do administrador.",
+      profissional: atualizado,
+    });
+  } catch (error) {
+    console.error("Erro ao solicitar promoção:", error);
+    return res
+      .status(500)
+      .json({ error: "Erro interno ao enviar pedido de promoção." });
+  }
+});
+
+// 8. Esqueci a senha
 app.post("/api/esquecisenha", async (req, res) => {
   try {
     const email = String(req.body?.email || "").trim().toLowerCase();
@@ -774,7 +859,7 @@ app.post("/api/esquecisenha", async (req, res) => {
   }
 });
 
-// 9. Redefinir senha (aceita código de 6 dígitos ou token web)
+// 9. Redefinir senha
 app.post("/api/redefinir-senha", async (req, res) => {
   const { token, codigo, email, novaSenha } = req.body || {};
   const valorCredencial = String(codigo || token || "").trim();
@@ -895,7 +980,6 @@ app.get("/api/profissionais/:id/avaliacoes", async (req, res) => {
 // ROTAS DE ANÚNCIOS (PÚBLICAS E ADMIN)
 // ==================================================================
 
-// 1. Listar anúncios ativos para o site público
 app.get("/api/anuncios", async (req, res) => {
   try {
     const { data: anuncios, error } = await supabase
@@ -916,7 +1000,6 @@ app.get("/api/anuncios", async (req, res) => {
   }
 });
 
-// 2. Listar todos os anúncios no Painel de Administração
 app.get("/api/admin/anuncios", verificarAdmin, async (req, res) => {
   try {
     const { data: anuncios, error } = await supabase
@@ -936,7 +1019,6 @@ app.get("/api/admin/anuncios", verificarAdmin, async (req, res) => {
   }
 });
 
-// 3. Cadastrar novos anúncios
 app.post(
   "/api/admin/anuncios",
   verificarAdmin,
@@ -1000,7 +1082,6 @@ app.post(
   }
 );
 
-// 4. Editar Anúncio (PUT /api/admin/anuncios/:id)
 app.put(
   "/api/admin/anuncios/:id",
   verificarAdmin,
@@ -1096,6 +1177,94 @@ app.put(
 // ROTAS DE ADMINISTRAÇÃO (GERAL)
 // ==================================================================
 
+// ---- PROMOÇÕES (ADMIN) ----
+
+app.get("/api/admin/promocoes", verificarAdmin, async (req, res) => {
+  try {
+    const statusSolicitado = String(req.query.status || "pendente").toLowerCase();
+    const statusValido = ["pendente", "aprovado", "rejeitado"].includes(
+      statusSolicitado
+    )
+      ? statusSolicitado
+      : "pendente";
+
+    const { data, error } = await supabase
+      .from("profissionais")
+      .select(
+        "id, nome, email, telefone, paisContacto, role, profissao, area_id, whatsapp, paisWhat, localizacao, trabalho, domicilio, foto, pedido_promocao, pedido_promocao_em, pedido_promocao_obs, aprovado_por, aprovado_em"
+      )
+      .eq("pedido_promocao", statusValido)
+      .or("excluido.is.null,excluido.eq.false")
+      .order("pedido_promocao_em", { ascending: false });
+
+    if (error) throw error;
+    return res.status(200).json({ data: data || [] });
+  } catch (err) {
+    console.error("Erro ao listar pedidos de promoção:", err);
+    return res
+      .status(500)
+      .json({ error: "Erro ao carregar pedidos de promoção." });
+  }
+});
+
+app.patch("/api/admin/promocoes/:id", verificarAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { acao, obs } = req.body || {};
+
+    if (!["aprovar", "rejeitar"].includes(acao)) {
+      return res
+        .status(400)
+        .json({ error: "Ação inválida. Use 'aprovar' ou 'rejeitar'." });
+    }
+
+    const { data: atual, error: erroBusca } = await supabase
+      .from("profissionais")
+      .select("id, role, pedido_promocao, excluido")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (erroBusca || !atual || atual.excluido) {
+      return res.status(404).json({ error: "Conta não encontrada." });
+    }
+
+    const ehAprovar = acao === "aprovar";
+    const campos = {
+      pedido_promocao: ehAprovar ? "aprovado" : "rejeitado",
+      pedido_promocao_obs: obs ? String(obs).trim() : null,
+      aprovado_por: req.adminUsuario?.id || req.headers["x-admin-id"] || null,
+      aprovado_em: new Date().toISOString(),
+    };
+
+    if (ehAprovar) {
+      campos.role = "profissional";
+    }
+
+    const { data, error } = await supabase
+      .from("profissionais")
+      .update(campos)
+      .eq("id", id)
+      .select(
+        "id, nome, email, role, profissao, pedido_promocao, pedido_promocao_obs, aprovado_por, aprovado_em"
+      )
+      .single();
+
+    if (error) throw error;
+
+    return res.status(200).json({
+      message: ehAprovar
+        ? "Promoção aprovada e conta atualizada para trabalhador."
+        : "Pedido de promoção rejeitado.",
+      profissional: data,
+    });
+  } catch (err) {
+    console.error("Erro ao decidir promoção:", err);
+    return res
+      .status(500)
+      .json({ error: "Erro ao processar decisão da promoção." });
+  }
+});
+
 // ---- PROFISSIONAIS (ADMIN) ----
 
 app.get("/api/admin/profissionais", verificarAdmin, async (req, res) => {
@@ -1107,7 +1276,12 @@ app.get("/api/admin/profissionais", verificarAdmin, async (req, res) => {
       .order("created_at", { ascending: false });
 
     if (error) throw error;
-    return res.status(200).json(data || []);
+    const limpos = (data || []).map((item) => {
+      const copia = { ...item };
+      delete copia.senha;
+      return copia;
+    });
+    return res.status(200).json(limpos);
   } catch (err) {
     console.error(
       "Erro ao listar todos os profissionais para o Admin:",
@@ -1118,39 +1292,6 @@ app.get("/api/admin/profissionais", verificarAdmin, async (req, res) => {
       .json({ error: "Erro ao carregar a lista do painel administrativo." });
   }
 });
-
-app.patch(
-  "/api/admin/profissionais/:id/condicao",
-  verificarAdmin,
-  async (req, res) => {
-    const { id } = req.params;
-    const { condicao } = req.body;
-
-    if (!["Aprovado", "Rejeitado", "Pendente"].includes(condicao)) {
-      return res.status(400).json({ error: "Condição inválida." });
-    }
-
-    try {
-      const { data, error } = await supabase
-        .from("profissionais")
-        .update({ condicao })
-        .eq("id", id)
-        .select();
-
-      if (error) throw error;
-
-      return res.status(200).json({
-        message: `Profissional ${condicao.toLowerCase()} com sucesso!`,
-        profissional: data[0],
-      });
-    } catch (err) {
-      console.error("Erro ao atualizar condição:", err);
-      return res
-        .status(500)
-        .json({ error: "Erro ao atualizar estado do profissional." });
-    }
-  }
-);
 
 app.patch(
   "/api/admin/profissionais/:id/status",
