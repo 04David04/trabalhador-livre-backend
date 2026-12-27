@@ -268,6 +268,42 @@ app.get("/api/profissionais", async (req, res) => {
   }
 });
 
+// 1b. Buscar perfil autenticado por ID (sincronização de role e pedido_promocao)
+app.get("/api/profissionais/:id", async (req, res) => {
+  try {
+    const usuarioAutenticado = await obterUsuarioAutenticado(req);
+    if (!usuarioAutenticado) {
+      return res.status(401).json({ error: "Sessão inválida ou expirada." });
+    }
+
+    const { id } = req.params;
+    const ehAdmin = usuarioAutenticado.role === "admin";
+    if (!ehAdmin && String(usuarioAutenticado.id) !== String(id)) {
+      return res
+        .status(403)
+        .json({ error: "Sem permissão para aceder a este perfil." });
+    }
+
+    const { data, error } = await supabase
+      .from("profissionais")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (error || !data || data.excluido) {
+      return res.status(404).json({ error: "Conta não encontrada." });
+    }
+
+    delete data.senha;
+    return res.status(200).json({ profissional: data });
+  } catch (err) {
+    console.error("Erro ao buscar perfil:", err);
+    return res
+      .status(500)
+      .json({ error: "Erro interno ao carregar perfil." });
+  }
+});
+
 // 2. Cliente envia avaliação
 app.post("/api/avaliacoes", async (req, res) => {
   try {
@@ -719,8 +755,12 @@ app.post("/api/profissionais/:id/solicitar-promocao", async (req, res) => {
       return res.status(404).json({ error: "Conta não encontrada." });
     }
 
-    if (atual.role === "profissional") {
-      return res.status(400).json({ error: "A conta já é de trabalhador." });
+    if (atual.role === "profissional" || atual.role === "admin") {
+      return res.status(400).json({
+        error: "A conta já é de trabalhador.",
+        role: atual.role,
+        pedido_promocao: "aprovado",
+      });
     }
 
     const { profissao, area_id, trabalho, whatsapp, paisWhat, localizacao, domicilio } =
@@ -1509,3 +1549,4 @@ const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`Servidor a executar na porta ${PORT}`);
 });
+```[cite: 4]
