@@ -162,6 +162,22 @@ async function obterUsuarioAutenticado(req) {
   }
 }
 
+function formatarVersaoApp(row) {
+  const cfg = row || {};
+  return {
+    latestVersionCode: Number(cfg.latest_version_code) || 1,
+    latestVersionName: String(cfg.latest_version_name || "1.0.0"),
+    minSupportedVersionCode: Number(cfg.min_supported_version_code) || 1,
+    apkUrl: String(cfg.apk_url || ""),
+    titulo: String(cfg.titulo || "Nova versão disponível"),
+    mensagem: String(
+      cfg.mensagem ||
+        "Atualize a aplicação para continuar a usar o Trabalhador Livre."
+    ),
+    updatedAt: cfg.updated_at || null,
+  };
+}
+
 // ------------------------------------------------------------------
 // MIDDLEWARE DE AUTENTICAÇÃO DE ADMINISTRADOR
 // ------------------------------------------------------------------
@@ -210,6 +226,23 @@ const verificarAdmin = async (req, res, next) => {
 // ==================================================================
 // ROTAS PÚBLICAS
 // ==================================================================
+
+// 0. Versão do aplicativo (controlo de atualização opcional/obrigatória)
+app.get("/api/app/versao", async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from("app_config")
+      .select("*")
+      .eq("id", 1)
+      .maybeSingle();
+
+    if (error) throw error;
+    return res.status(200).json(formatarVersaoApp(data));
+  } catch (err) {
+    console.error("Erro ao consultar versão do app:", err);
+    return res.status(200).json(formatarVersaoApp(null));
+  }
+});
 
 // 1. Listar profissionais PÚBLICOS
 app.get("/api/profissionais", async (req, res) => {
@@ -675,7 +708,6 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
       camposAtualizacao.senha = await bcrypt.hash(novaSenha, 10);
     }
 
-    // Apenas admin pode alterar role ou pedido_promocao diretamente via PUT
     if (role !== undefined && ehAdmin) {
       const rolesPermitidos = ["cliente", "profissional", "admin"];
       if (!rolesPermitidos.includes(role)) {
@@ -1217,6 +1249,95 @@ app.put(
 // ROTAS DE ADMINISTRAÇÃO (GERAL)
 // ==================================================================
 
+// ---- VERSÃO DO APP (ADMIN) ----
+
+app.get("/api/admin/app/versao", verificarAdmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from("app_config")
+      .select("*")
+      .eq("id", 1)
+      .maybeSingle();
+
+    if (error) throw error;
+    return res.status(200).json(formatarVersaoApp(data));
+  } catch (err) {
+    console.error("Erro ao obter versão do app no Admin:", err);
+    return res
+      .status(500)
+      .json({ error: "Erro ao carregar configuração de versão." });
+  }
+});
+
+app.put("/api/admin/app/versao", verificarAdmin, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const latestVersionCode = Number(body.latestVersionCode);
+    const minSupportedVersionCode = Number(body.minSupportedVersionCode);
+    const latestVersionName = String(body.latestVersionName || "").trim();
+    const apkUrl = String(body.apkUrl || "").trim();
+    const titulo = String(body.titulo || "Nova versão disponível").trim();
+    const mensagem = String(
+      body.mensagem ||
+        "Atualize a aplicação para continuar a usar o Trabalhador Livre."
+    ).trim();
+
+    if (
+      !Number.isInteger(latestVersionCode) ||
+      latestVersionCode < 1 ||
+      !Number.isInteger(minSupportedVersionCode) ||
+      minSupportedVersionCode < 1
+    ) {
+      return res.status(400).json({
+        error:
+          "latestVersionCode e minSupportedVersionCode devem ser números inteiros maiores ou iguais a 1.",
+      });
+    }
+
+    if (!latestVersionName) {
+      return res
+        .status(400)
+        .json({ error: "latestVersionName é obrigatório." });
+    }
+
+    if (apkUrl && !/^https?:\/\//i.test(apkUrl)) {
+      return res
+        .status(400)
+        .json({ error: "apkUrl deve começar por http:// ou https://." });
+    }
+
+    const payload = {
+      id: 1,
+      latest_version_code: latestVersionCode,
+      latest_version_name: latestVersionName,
+      min_supported_version_code: minSupportedVersionCode,
+      apk_url: apkUrl,
+      titulo,
+      mensagem,
+      updated_at: new Date().toISOString(),
+      updated_by: req.adminUsuario?.id || null,
+    };
+
+    const { data, error } = await supabase
+      .from("app_config")
+      .upsert(payload, { onConflict: "id" })
+      .select()
+      .single();
+
+    if (error) throw error;
+
+    return res.status(200).json({
+      message: "Configuração de versão atualizada com sucesso!",
+      data: formatarVersaoApp(data),
+    });
+  } catch (err) {
+    console.error("Erro ao atualizar versão do app:", err);
+    return res
+      .status(500)
+      .json({ error: "Erro ao atualizar configuração de versão." });
+  }
+});
+
 // ---- PROMOÇÕES (ADMIN) ----
 
 app.get("/api/admin/promocoes", verificarAdmin, async (req, res) => {
@@ -1549,4 +1670,3 @@ const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`Servidor a executar na porta ${PORT}`);
 });
-```[cite: 4]
