@@ -20,7 +20,12 @@ const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-const upload = multer({ storage: multer.memoryStorage() });
+const BUCKET_RELEASES = process.env.SUPABASE_RELEASES_BUCKET || "app-releases";
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 200 * 1024 * 1024 }, // 200 MB para APKs
+});
 
 // ------------------------------------------------------------------
 // HELPERS
@@ -73,7 +78,7 @@ function extrairCaminhoBucket(urlFoto, bucket = "profissionais") {
   if (!urlFoto) return null;
   try {
     const partes = urlFoto.split(`/storage/v1/object/public/${bucket}/`);
-    return partes.length > 1 ? partes[1] : null;
+    return partes.length > 1 ? decodeURIComponent(partes[1]) : null;
   } catch (e) {
     return null;
   }
@@ -82,7 +87,7 @@ function extrairCaminhoBucket(urlFoto, bucket = "profissionais") {
 function extrairCaminhoStorage(urlCompleta, bucket = "anuncios") {
   if (!urlCompleta || !urlCompleta.includes(bucket)) return null;
   const partes = urlCompleta.split(`${bucket}/`);
-  return partes.length > 1 ? partes[1] : null;
+  return partes.length > 1 ? decodeURIComponent(partes[1]) : null;
 }
 
 async function uploadParaStorage(file, bucket, pasta = "") {
@@ -162,19 +167,72 @@ async function obterUsuarioAutenticado(req) {
   }
 }
 
-function formatarVersaoApp(row) {
-  const cfg = row || {};
+function parseBoolean(valor, padrao = false) {
+  if (typeof valor === "boolean") return valor;
+  if (typeof valor === "string") {
+    const limpo = valor.trim().toLowerCase();
+    if (limpo === "true" || limpo === "1" || limpo === "sim") return true;
+    if (limpo === "false" || limpo === "0" || limpo === "nao" || limpo === "não")
+      return false;
+  }
+  return padrao;
+}
+
+async function carregarEstadoVersoes() {
+  const [{ data: versoes, error: errVersoes }, { data: config, error: errConfig }] =
+    await Promise.all([
+      supabase
+        .from("app_versoes")
+        .select("*")
+        .order("version_code", { ascending: false }),
+      supabase
+        .from("app_config")
+        .select(
+          "id, latest_version_code, latest_version_name, download_disponivel, updated_at, updated_by"
+        )
+        .eq("id", 1)
+        .maybeSingle(),
+    ]);
+
+  if (errVersoes) throw errVersoes;
+  if (errConfig) throw errConfig;
+
+  const lista = versoes || [];
+  const ativa =
+    lista.find((v) => v.e_atual) ||
+    lista.find((v) => v.download_disponivel && v.apk_url?.trim()) ||
+    lista[0] ||
+    null;
+
+  const globalDisponivel = config?.download_disponivel ?? true;
+  const apkUrl = String(ativa?.apk_url || "");
+  const downloadDisponivel = Boolean(
+    globalDisponivel && ativa?.download_disponivel && apkUrl.trim()
+  );
+
   return {
-    latestVersionCode: Number(cfg.latest_version_code) || 1,
-    latestVersionName: String(cfg.latest_version_name || "1.0.0"),
-    minSupportedVersionCode: Number(cfg.min_supported_version_code) || 1,
-    apkUrl: String(cfg.apk_url || ""),
-    titulo: String(cfg.titulo || "Nova versão disponível"),
-    mensagem: String(
-      cfg.mensagem ||
-        "Atualize a aplicação para continuar a usar o Trabalhador Livre."
-    ),
-    updatedAt: cfg.updated_at || null,
+    config: config || null,
+    versoes: lista,
+    ativa,
+    resposta: {
+      latestVersionCode: Number(ativa?.version_code ?? config?.latest_version_code) || 1,
+      latestVersionName: String(
+        ativa?.version_name || config?.latest_version_name || "1.0.0"
+      ),
+      minSupportedVersionCode: Number(ativa?.min_supported_version_code) || 1,
+      apkUrl,
+      downloadDisponivel,
+      globalDownloadDisponivel: Boolean(globalDisponivel),
+      tamanhoMb: ativa?.tamanho_mb ?? null,
+      sha256: String(ativa?.sha256 || ""),
+      titulo: String(ativa?.titulo || "Nova versão disponível"),
+      mensagem: String(
+        ativa?.novidades ||
+          "Atualize a aplicação para continuar a usar o Trabalhador Livre."
+      ),
+      updatedAt: ativa?.publicado_em || config?.updated_at || null,
+      historico: lista,
+    },
   };
 }
 
@@ -227,20 +285,29 @@ const verificarAdmin = async (req, res, next) => {
 // ROTAS PÚBLICAS
 // ==================================================================
 
-// 0. Versão do aplicativo (controlo de atualização opcional/obrigatória)
+// 0. Versão do aplicativo (fonte principal: app_versoes + flag global app_config)
 app.get("/api/app/versao", async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from("app_config")
-      .select("*")
-      .eq("id", 1)
-      .maybeSingle();
-
-    if (error) throw error;
-    return res.status(200).json(formatarVersaoApp(data));
+    const estado = await carregarEstadoVersoes();
+    res.set("Cache-Control", "no-store");
+    return res.status(200).json(estado.resposta);
   } catch (err) {
     console.error("Erro ao consultar versão do app:", err);
-    return res.status(200).json(formatarVersaoApp(null));
+    return res.status(200).json({
+      latestVersionCode: 1,
+      latestVersionName: "1.0.0",
+      minSupportedVersionCode: 1,
+      apkUrl: "",
+      downloadDisponivel: false,
+      globalDownloadDisponivel: false,
+      tamanhoMb: null,
+      sha256: "",
+      titulo: "Nova versão disponível",
+      mensagem:
+        "Atualize a aplicação para continuar a usar o Trabalhador Livre.",
+      updatedAt: null,
+      historico: [],
+    });
   }
 });
 
@@ -301,7 +368,7 @@ app.get("/api/profissionais", async (req, res) => {
   }
 });
 
-// 1b. Buscar perfil autenticado por ID (sincronização de role e pedido_promocao)
+// 1b. Buscar perfil autenticado por ID
 app.get("/api/profissionais/:id", async (req, res) => {
   try {
     const usuarioAutenticado = await obterUsuarioAutenticado(req);
@@ -389,7 +456,7 @@ app.get("/api/areas", async (req, res) => {
   }
 });
 
-// 4. Cadastro de conta inicial (sempre começa como cliente)
+// 4. Cadastro de conta inicial
 app.post("/api/profissionais", async (req, res) => {
   try {
     const { nome, telefone, paisContacto, email, senha } = req.body || {};
@@ -567,7 +634,7 @@ app.post("/api/login/verificar", async (req, res) => {
   }
 });
 
-// 7. Atualizar perfil (NUNCA permite auto-alteração de role ou pedido_promocao)
+// 7. Atualizar perfil
 app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
   try {
     const { id } = req.params;
@@ -760,7 +827,7 @@ app.put("/api/profissionais/:id", upload.single("foto"), async (req, res) => {
   }
 });
 
-// 7b. Solicitar promoção para trabalhador (aguarda aprovação do admin)
+// 7b. Solicitar promoção para trabalhador
 app.post("/api/profissionais/:id/solicitar-promocao", async (req, res) => {
   try {
     const { id } = req.params;
@@ -1249,18 +1316,12 @@ app.put(
 // ROTAS DE ADMINISTRAÇÃO (GERAL)
 // ==================================================================
 
-// ---- VERSÃO DO APP (ADMIN) ----
+// ---- VERSÕES E UPLOAD DE APK (ADMIN) ----
 
 app.get("/api/admin/app/versao", verificarAdmin, async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from("app_config")
-      .select("*")
-      .eq("id", 1)
-      .maybeSingle();
-
-    if (error) throw error;
-    return res.status(200).json(formatarVersaoApp(data));
+    const estado = await carregarEstadoVersoes();
+    return res.status(200).json(estado.resposta);
   } catch (err) {
     console.error("Erro ao obter versão do app no Admin:", err);
     return res
@@ -1269,66 +1330,206 @@ app.get("/api/admin/app/versao", verificarAdmin, async (req, res) => {
   }
 });
 
+app.post(
+  "/api/admin/app/versoes/upload",
+  verificarAdmin,
+  upload.single("apk"),
+  async (req, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        return res
+          .status(400)
+          .json({ error: "Ficheiro .apk obrigatório (campo 'apk')." });
+      }
+
+      const body = req.body || {};
+      const versionCode = Number(body.version_code ?? body.latestVersionCode);
+      const versionName = String(
+        body.version_name ?? body.latestVersionName ?? ""
+      ).trim();
+      const minSupportedVersionCode = Number(
+        body.min_supported_version_code ?? body.minSupportedVersionCode ?? 1
+      );
+      const titulo = String(
+        body.titulo || `Atualização — v${versionName}`
+      ).trim();
+      const novidades = String(body.novidades ?? body.mensagem ?? "").trim();
+      const downloadDisponivel = parseBoolean(body.download_disponivel, true);
+      const eAtual = parseBoolean(body.e_atual, true);
+
+      if (
+        !Number.isInteger(versionCode) ||
+        versionCode < 1 ||
+        !Number.isInteger(minSupportedVersionCode) ||
+        minSupportedVersionCode < 1
+      ) {
+        return res.status(400).json({
+          error:
+            "version_code e min_supported_version_code devem ser inteiros maiores ou iguais a 1.",
+        });
+      }
+
+      if (!versionName) {
+        return res.status(400).json({ error: "version_name é obrigatório." });
+      }
+
+      const sha256 = crypto
+        .createHash("sha256")
+        .update(file.buffer)
+        .digest("hex");
+      const tamanhoMb = Number((file.size / (1024 * 1024)).toFixed(2));
+      const storagePath = `android/trabalhador-livre-v${versionName}-code${versionCode}.apk`;
+
+      const { error: uploadError } = await supabase.storage
+        .from(BUCKET_RELEASES)
+        .upload(storagePath, file.buffer, {
+          contentType: "application/vnd.android.package-archive",
+          upsert: true,
+        });
+
+      if (uploadError) throw uploadError;
+
+      const { data: publicUrlData } = supabase.storage
+        .from(BUCKET_RELEASES)
+        .getPublicUrl(storagePath);
+
+      const { data: versao, error: dbError } = await supabase
+        .from("app_versoes")
+        .upsert(
+          {
+            version_code: versionCode,
+            version_name: versionName,
+            min_supported_version_code: minSupportedVersionCode,
+            titulo,
+            novidades,
+            apk_url: publicUrlData.publicUrl,
+            tamanho_mb: tamanhoMb,
+            sha256,
+            download_disponivel: downloadDisponivel,
+            e_atual: eAtual,
+            publicado_em: new Date().toISOString(),
+          },
+          { onConflict: "version_code" }
+        )
+        .select()
+        .single();
+
+      if (dbError) throw dbError;
+
+      if (req.adminUsuario?.id) {
+        await supabase
+          .from("app_config")
+          .update({ updated_by: req.adminUsuario.id })
+          .eq("id", 1);
+      }
+
+      const estado = await carregarEstadoVersoes();
+
+      return res.status(201).json({
+        message: "APK enviado e versão registada com sucesso!",
+        storagePath,
+        versao,
+        data: estado.resposta,
+      });
+    } catch (err) {
+      console.error("Erro no upload de APK:", err);
+      return res
+        .status(500)
+        .json({ error: err.message || "Erro ao fazer upload do APK." });
+    }
+  }
+);
+
 app.put("/api/admin/app/versao", verificarAdmin, async (req, res) => {
   try {
     const body = req.body || {};
-    const latestVersionCode = Number(body.latestVersionCode);
-    const minSupportedVersionCode = Number(body.minSupportedVersionCode);
-    const latestVersionName = String(body.latestVersionName || "").trim();
-    const apkUrl = String(body.apkUrl || "").trim();
+    const versionCode = Number(body.version_code ?? body.latestVersionCode);
+    const minSupportedVersionCode = Number(
+      body.min_supported_version_code ?? body.minSupportedVersionCode ?? 1
+    );
+    const versionName = String(
+      body.version_name ?? body.latestVersionName ?? ""
+    ).trim();
+    const apkUrl = String(body.apk_url ?? body.apkUrl ?? "").trim();
     const titulo = String(body.titulo || "Nova versão disponível").trim();
-    const mensagem = String(
-      body.mensagem ||
+    const novidades = String(
+      body.novidades ??
+        body.mensagem ??
         "Atualize a aplicação para continuar a usar o Trabalhador Livre."
     ).trim();
+    const sha256 = String(body.sha256 || "").trim();
+    const tamanhoMb =
+      body.tamanho_mb !== undefined && body.tamanho_mb !== null && body.tamanho_mb !== ""
+        ? Number(body.tamanho_mb)
+        : null;
+    const downloadDisponivel = parseBoolean(body.download_disponivel, true);
+    const eAtual = parseBoolean(body.e_atual, true);
 
     if (
-      !Number.isInteger(latestVersionCode) ||
-      latestVersionCode < 1 ||
+      !Number.isInteger(versionCode) ||
+      versionCode < 1 ||
       !Number.isInteger(minSupportedVersionCode) ||
       minSupportedVersionCode < 1
     ) {
       return res.status(400).json({
         error:
-          "latestVersionCode e minSupportedVersionCode devem ser números inteiros maiores ou iguais a 1.",
+          "version_code e min_supported_version_code devem ser inteiros maiores ou iguais a 1.",
       });
     }
 
-    if (!latestVersionName) {
-      return res
-        .status(400)
-        .json({ error: "latestVersionName é obrigatório." });
+    if (!versionName) {
+      return res.status(400).json({ error: "version_name é obrigatório." });
     }
 
     if (apkUrl && !/^https?:\/\//i.test(apkUrl)) {
       return res
         .status(400)
-        .json({ error: "apkUrl deve começar por http:// ou https://." });
+        .json({ error: "apk_url deve começar por http:// ou https://." });
     }
 
-    const payload = {
-      id: 1,
-      latest_version_code: latestVersionCode,
-      latest_version_name: latestVersionName,
-      min_supported_version_code: minSupportedVersionCode,
-      apk_url: apkUrl,
-      titulo,
-      mensagem,
-      updated_at: new Date().toISOString(),
-      updated_by: req.adminUsuario?.id || null,
-    };
-
-    const { data, error } = await supabase
-      .from("app_config")
-      .upsert(payload, { onConflict: "id" })
+    const { data: versao, error } = await supabase
+      .from("app_versoes")
+      .upsert(
+        {
+          version_code: versionCode,
+          version_name: versionName,
+          min_supported_version_code: minSupportedVersionCode,
+          titulo,
+          novidades,
+          apk_url: apkUrl,
+          tamanho_mb: Number.isFinite(tamanhoMb) ? tamanhoMb : null,
+          sha256,
+          download_disponivel: downloadDisponivel,
+          e_atual: eAtual,
+          publicado_em: new Date().toISOString(),
+        },
+        { onConflict: "version_code" }
+      )
       .select()
       .single();
 
     if (error) throw error;
 
+    const camposConfig = {
+      updated_at: new Date().toISOString(),
+      updated_by: req.adminUsuario?.id || null,
+    };
+    if (body.global_download_disponivel !== undefined) {
+      camposConfig.download_disponivel = parseBoolean(
+        body.global_download_disponivel,
+        true
+      );
+    }
+
+    await supabase.from("app_config").update(camposConfig).eq("id", 1);
+
+    const estado = await carregarEstadoVersoes();
+
     return res.status(200).json({
-      message: "Configuração de versão atualizada com sucesso!",
-      data: formatarVersaoApp(data),
+      message: "Versão guardada com sucesso!",
+      versao,
+      data: estado.resposta,
     });
   } catch (err) {
     console.error("Erro ao atualizar versão do app:", err);
@@ -1337,6 +1538,141 @@ app.put("/api/admin/app/versao", verificarAdmin, async (req, res) => {
       .json({ error: "Erro ao atualizar configuração de versão." });
   }
 });
+
+app.patch(
+  "/api/admin/app/versoes/:versionCode/ativar",
+  verificarAdmin,
+  async (req, res) => {
+    try {
+      const versionCode = Number(req.params.versionCode);
+      if (!Number.isInteger(versionCode) || versionCode < 1) {
+        return res.status(400).json({ error: "versionCode inválido." });
+      }
+
+      const { data: versao, error } = await supabase
+        .from("app_versoes")
+        .update({ e_atual: true })
+        .eq("version_code", versionCode)
+        .select()
+        .single();
+
+      if (error || !versao) {
+        return res.status(404).json({ error: "Versão não encontrada." });
+      }
+
+      if (req.adminUsuario?.id) {
+        await supabase
+          .from("app_config")
+          .update({ updated_by: req.adminUsuario.id })
+          .eq("id", 1);
+      }
+
+      const estado = await carregarEstadoVersoes();
+      return res.status(200).json({
+        message: `Versão ${versao.version_name} marcada como atual.`,
+        versao,
+        data: estado.resposta,
+      });
+    } catch (err) {
+      console.error("Erro ao ativar versão:", err);
+      return res.status(500).json({ error: "Erro ao ativar versão." });
+    }
+  }
+);
+
+app.patch(
+  "/api/admin/app/versoes/:versionCode/disponibilidade",
+  verificarAdmin,
+  async (req, res) => {
+    try {
+      const versionCode = Number(req.params.versionCode);
+      const { download_disponivel } = req.body || {};
+
+      if (!Number.isInteger(versionCode) || versionCode < 1) {
+        return res.status(400).json({ error: "versionCode inválido." });
+      }
+
+      if (typeof download_disponivel !== "boolean") {
+        return res
+          .status(400)
+          .json({ error: "download_disponivel deve ser booleano." });
+      }
+
+      const { data: versao, error } = await supabase
+        .from("app_versoes")
+        .update({ download_disponivel })
+        .eq("version_code", versionCode)
+        .select()
+        .single();
+
+      if (error || !versao) {
+        return res.status(404).json({ error: "Versão não encontrada." });
+      }
+
+      return res.status(200).json({
+        message: "Disponibilidade atualizada.",
+        versao,
+      });
+    } catch (err) {
+      console.error("Erro ao atualizar disponibilidade:", err);
+      return res
+        .status(500)
+        .json({ error: "Erro ao atualizar disponibilidade." });
+    }
+  }
+);
+
+app.delete(
+  "/api/admin/app/versoes/:versionCode",
+  verificarAdmin,
+  async (req, res) => {
+    try {
+      const versionCode = Number(req.params.versionCode);
+      if (!Number.isInteger(versionCode) || versionCode < 1) {
+        return res.status(400).json({ error: "versionCode inválido." });
+      }
+
+      const { data: versao, error: erroBusca } = await supabase
+        .from("app_versoes")
+        .select("*")
+        .eq("version_code", versionCode)
+        .maybeSingle();
+
+      if (erroBusca || !versao) {
+        return res.status(404).json({ error: "Versão não encontrada." });
+      }
+
+      if (versao.e_atual) {
+        return res.status(400).json({
+          error:
+            "Não podes eliminar a versão marcada como atual. Ativa outra versão primeiro.",
+        });
+      }
+
+      const caminhoStorage = extrairCaminhoBucket(
+        versao.apk_url,
+        BUCKET_RELEASES
+      );
+      if (caminhoStorage) {
+        await supabase.storage.from(BUCKET_RELEASES).remove([caminhoStorage]);
+      }
+
+      const { error: erroDelete } = await supabase
+        .from("app_versoes")
+        .delete()
+        .eq("version_code", versionCode);
+
+      if (erroDelete) throw erroDelete;
+
+      return res.status(200).json({
+        message: `Versão ${versao.version_name} removida com sucesso.`,
+      });
+    } catch (err) {
+      console.error("Erro ao eliminar versão:", err);
+      return res.status(500).json({ error: "Erro ao eliminar versão." });
+    }
+  }
+);
 
 // ---- PROMOÇÕES (ADMIN) ----
 
