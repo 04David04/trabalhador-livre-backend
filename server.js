@@ -9,7 +9,30 @@ const crypto = require("crypto");
 
 const app = express();
 
-app.use(cors());
+const origensPermitidas = [
+  "http://localhost:5173",
+  "https://trabalhadorlivre.vercel.app",
+  process.env.FRONTEND_URL,
+]
+  .filter(Boolean)
+  .map((u) => u.replace(/\/+$/, ""));
+
+const corsOptions = {
+  origin(origin, callback) {
+    if (!origin || origensPermitidas.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error("Origem não permitida pelo CORS."));
+  },
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-admin-id"],
+  credentials: true,
+  optionsSuccessStatus: 204,
+};
+
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
