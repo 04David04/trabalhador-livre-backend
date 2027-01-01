@@ -21,6 +21,11 @@ const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
 const BUCKET_RELEASES = process.env.SUPABASE_RELEASES_BUCKET || "app-releases";
+const PUBLIC_DOWNLOAD_BASE_URL = String(
+  process.env.PUBLIC_DOWNLOAD_BASE_URL ||
+    process.env.FRONTEND_URL ||
+    "https://trabalhadorlivre.vercel.app"
+).replace(/\/+$/, "");
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -45,6 +50,19 @@ function hashCodigoRecuperacao(codigo) {
 function senhaAtendePolitica(senha) {
   if (typeof senha !== "string") return false;
   return senha.length >= 6 && /[A-Z]/.test(senha) && /[a-z]/.test(senha);
+}
+
+function sanitizarVersaoArquivo(versionName) {
+  return String(versionName || "")
+    .trim()
+    .replace(/\s+/g, "-")
+    .replace(/[^a-zA-Z0-9._-]/g, "");
+}
+
+function montarUrlDownloadMascarada(versionName) {
+  const limpa = sanitizarVersaoArquivo(versionName);
+  if (!limpa) return `${PUBLIC_DOWNLOAD_BASE_URL}/download/trabalhador-livre.apk`;
+  return `${PUBLIC_DOWNLOAD_BASE_URL}/download/trabalhador-livre-v${limpa}.apk`;
 }
 
 async function enviarEmailBrevo({ to, subject, html }) {
@@ -197,7 +215,11 @@ async function carregarEstadoVersoes() {
   if (errVersoes) throw errVersoes;
   if (errConfig) throw errConfig;
 
-  const lista = versoes || [];
+  const lista = (versoes || []).map((v) => ({
+    ...v,
+    download_url: montarUrlDownloadMascarada(v.version_name),
+  }));
+
   const ativa =
     lista.find((v) => v.e_atual) ||
     lista.find((v) => v.download_disponivel && v.apk_url?.trim()) ||
@@ -221,6 +243,7 @@ async function carregarEstadoVersoes() {
       ),
       minSupportedVersionCode: Number(ativa?.min_supported_version_code) || 1,
       apkUrl,
+      downloadUrl: `${PUBLIC_DOWNLOAD_BASE_URL}/download/trabalhador-livre.apk`,
       downloadDisponivel,
       globalDownloadDisponivel: Boolean(globalDisponivel),
       tamanhoMb: ativa?.tamanho_mb ?? null,
@@ -234,6 +257,37 @@ async function carregarEstadoVersoes() {
       historico: lista,
     },
   };
+}
+
+function resolverAlvoDownload(estado, req) {
+  if (!estado.resposta.globalDownloadDisponivel) {
+    return { status: 503, error: "Downloads temporariamente suspensos." };
+  }
+
+  let alvo = null;
+  if (req.params.version !== undefined) {
+    const versaoSolicitada = sanitizarVersaoArquivo(req.params.version);
+    alvo = estado.versoes.find(
+      (v) => sanitizarVersaoArquivo(v.version_name) === versaoSolicitada
+    );
+  } else if (req.params.versionCode !== undefined) {
+    const codeParam = Number(req.params.versionCode);
+    if (!Number.isInteger(codeParam) || codeParam < 1) {
+      return { status: 400, error: "versionCode inválido." };
+    }
+    alvo = estado.versoes.find((v) => Number(v.version_code) === codeParam);
+  } else {
+    alvo = estado.ativa;
+  }
+
+  if (!alvo || !alvo.download_disponivel || !alvo.apk_url?.trim()) {
+    return {
+      status: 404,
+      error: "Ficheiro APK indisponível para esta versão.",
+    };
+  }
+
+  return { alvo };
 }
 
 // ------------------------------------------------------------------
@@ -298,6 +352,7 @@ app.get("/api/app/versao", async (req, res) => {
       latestVersionName: "1.0.0",
       minSupportedVersionCode: 1,
       apkUrl: "",
+      downloadUrl: `${PUBLIC_DOWNLOAD_BASE_URL}/download/trabalhador-livre.apk`,
       downloadDisponivel: false,
       globalDownloadDisponivel: false,
       tamanhoMb: null,
@@ -308,6 +363,52 @@ app.get("/api/app/versao", async (req, res) => {
       updatedAt: null,
       historico: [],
     });
+  }
+});
+
+// 0b. Download mascarado (redirect 302 após validar disponibilidade)
+app.get("/api/app/download", async (req, res) => {
+  try {
+    const estado = await carregarEstadoVersoes();
+    const resAlvo = resolverAlvoDownload(estado, req);
+    if (resAlvo.error) {
+      return res.status(resAlvo.status).json({ error: resAlvo.error });
+    }
+    res.set("Cache-Control", "no-store");
+    return res.redirect(302, resAlvo.alvo.apk_url);
+  } catch (err) {
+    console.error("Erro no download atual:", err);
+    return res.status(500).json({ error: "Erro ao iniciar o download." });
+  }
+});
+
+app.get("/api/app/download/versao/:version", async (req, res) => {
+  try {
+    const estado = await carregarEstadoVersoes();
+    const resAlvo = resolverAlvoDownload(estado, req);
+    if (resAlvo.error) {
+      return res.status(resAlvo.status).json({ error: resAlvo.error });
+    }
+    res.set("Cache-Control", "no-store");
+    return res.redirect(302, resAlvo.alvo.apk_url);
+  } catch (err) {
+    console.error("Erro no download por versão:", err);
+    return res.status(500).json({ error: "Erro ao iniciar o download." });
+  }
+});
+
+app.get("/api/app/download/:versionCode", async (req, res) => {
+  try {
+    const estado = await carregarEstadoVersoes();
+    const resAlvo = resolverAlvoDownload(estado, req);
+    if (resAlvo.error) {
+      return res.status(resAlvo.status).json({ error: resAlvo.error });
+    }
+    res.set("Cache-Control", "no-store");
+    return res.redirect(302, resAlvo.alvo.apk_url);
+  } catch (err) {
+    console.error("Erro no download por código:", err);
+    return res.status(500).json({ error: "Erro ao iniciar o download." });
   }
 });
 
@@ -1374,12 +1475,13 @@ app.post(
         return res.status(400).json({ error: "version_name é obrigatório." });
       }
 
+      const versionArquivo = sanitizarVersaoArquivo(versionName);
       const sha256 = crypto
         .createHash("sha256")
         .update(file.buffer)
         .digest("hex");
       const tamanhoMb = Number((file.size / (1024 * 1024)).toFixed(2));
-      const storagePath = `android/trabalhador-livre-v${versionName}-code${versionCode}.apk`;
+      const storagePath = `android/trabalhador-livre-v${versionArquivo}-code${versionCode}.apk`;
 
       const { error: uploadError } = await supabase.storage
         .from(BUCKET_RELEASES)
